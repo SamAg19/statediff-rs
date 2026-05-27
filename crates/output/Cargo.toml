@@ -1,0 +1,14 @@
+[package]
+name = "output"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+diff = { path = "../diff", features = [] }
+alloy-primitives.workspace = true
+comfy-table.workspace = true
+owo-colors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
