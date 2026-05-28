@@ -8,6 +8,7 @@ proof = { path = "../proof", features = [] }
 diff = { path = "../diff", features = [] }
 output = { path = "../output", features = [] }
 rpc = { path = "../rpc", features = [] }
+alloy-primitives.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
 indicatif.workspace = true
