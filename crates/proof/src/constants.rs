@@ -1,8 +1,0 @@
-use alloy_primitives::{B256, b256};
-
-pub const EMPTY_CODE_HASH: B256 =
-    b256!("0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
-pub const EMPTY_STORAGE_ROOT: B256 =
-    b256!("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
-pub const EMPTY_TRIE_ROOT: B256 = EMPTY_STORAGE_ROOT;
-pub const MAX_TRIE_DEPTH: usize = 64;

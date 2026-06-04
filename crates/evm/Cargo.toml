@@ -1,0 +1,22 @@
+[package]
+name = "evm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-rpc-types.workspace = true
+alloy-provider.workspace = true
+alloy-network.workspace = true
+alloy-eips.workspace = true
+revm.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+alloy-consensus.workspace = true
+decode = { path = "../decode" }
+output = { path = "../output" }
+rpc = { path = "../rpc" }
+tokio.workspace = true

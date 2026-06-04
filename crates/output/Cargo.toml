@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-diff = { path = "../diff", features = [] }
+decode = { path = "../decode", features = [] }
+evm = { path = "../evm", features = [] }
 alloy-primitives.workspace = true
+alloy-rpc-types.workspace = true
 comfy-table.workspace = true
 owo-colors.workspace = true
 serde.workspace = true

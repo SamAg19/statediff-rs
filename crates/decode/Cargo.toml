@@ -1,11 +1,12 @@
 [package]
-name = "diff"
+name = "decode"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-proof = { path = "../proof", features = [] }
+alloy-dyn-abi.workspace = true
+alloy-json-abi.workspace = true
 alloy-primitives.workspace = true
-alloy-rpc-types.workspace = true
+alloy-sol-types.workspace = true
 serde.workspace = true
 thiserror.workspace = true

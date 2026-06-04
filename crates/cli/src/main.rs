@@ -1,91 +1,55 @@
-use alloy_primitives::{Address, B256};
+pub mod subcommands;
+
+use alloy_primitives::{Address, B256, Bytes};
 use clap::Parser;
 use dotenvy::dotenv;
-use std::{env, str::FromStr};
+use evm::chain::ChainConfig;
+use rpc::get_provider;
+use std::env;
+use subcommands::{Commands, handle_subcommands};
 
 #[derive(Debug, Parser)]
-#[command(version, about = "Runs the state diff tracer")]
+#[command(version, about = "Runs local EVM transaction simulations")]
 struct Cli {
-    /// First block in the inclusive block range to diff.
+    /// Simulation mode to run.
+    #[command(subcommand)]
+    command: Commands,
+
+    /// Chain to simulate against, such as ethereum, base, optimism, or arbitrum.
     #[arg(long)]
-    start_block: u64,
-
-    /// Last block in the inclusive block range to diff.
-    #[arg(long)]
-    end_block: u64,
-
-    /// Address to include in the diff. May be repeated to include multiple addresses.
-    #[arg(long, short)]
-    address: Vec<String>,
-
-    /// Storage slot to include in the diff. Accepts up to 32 bytes and left-pads shorter values.
-    #[arg(long, short)]
-    slot: Vec<String>,
+    chain: String,
 
     /// HTTPS Ethereum RPC URL. HTTPS RPC is recommended.
     #[arg(long)]
     rpc_url: Option<String>,
 
-    /// Alchemy API key used for auto-discovery. Alchemy debug/trace access is required.
-    #[arg(long, default_value_t = String::from("ALCHEMY_API_KEY"))]
-    alchemy_api_key_env: String,
+    /// Environment variable that contains the Ethereum RPC URL.
+    #[arg(long, default_value_t = String::from("RPC_URL"))]
+    rpc_url_env: String,
 
-    /// Alchemy network name used for auto-discovery. Alchemy debug/trace access is required.
-    #[arg(long, env = "ALCHEMY_NETWORK", default_value_t = String::from("eth-mainnet"))]
-    alchemy_network: String,
-
-    /// Maximum proof and trace RPC requests per second.
-    #[arg(long, default_value_t = 5)]
-    rate_limit_rps: u64,
-
-    /// Maximum number of blocks per auto-discovery trace request. Alchemy debug/trace access is required.
-    #[arg(long, default_value_t = 50)]
-    max_trace_blocks: u64,
+    /// Maximum prior transactions to replay exactly before falling back to approximate mode.
+    #[arg(long)]
+    max_prior_txs: Option<u64>,
 
     /// Skip interactive confirmation prompts.
     #[arg(long)]
     yes: bool,
 
-    /// Directory where output files are written.
-    #[arg(long, default_value_t = String::from("./"))]
-    output_dir: String,
+    /// Print compact human-readable output without extra formatting.
+    #[arg(long, conflicts_with = "json_output")]
+    raw_output: bool,
 
-    /// Output format to write.
-    #[arg(long, default_value_t = String::from("all"))]
-    format: String,
+    /// Print machine-readable JSON output.
+    #[arg(long, conflicts_with = "raw_output")]
+    json_output: bool,
 
-    /// Include unchanged accounts and slots in the output.
-    #[arg(long)]
-    show_unchanged: bool,
-
-    /// Include full fetched proof data in the output.
-    #[arg(long)]
-    full: bool,
-
-    /// Only include contract accounts. Filters after proof fetching, so this does not reduce proof RPC cost.
-    #[arg(long, conflicts_with = "only_eoa")]
-    only_contracts: bool,
-
-    /// Only include externally owned accounts. Filters after proof fetching, so this does not reduce proof RPC cost.
-    #[arg(long, conflicts_with = "only_contracts")]
-    only_eoa: bool,
-
-    /// Accept the values trace, debug, info, warn, and error.
+    /// Set log verbosity. Accepts trace, debug, info, warn, and error.
     #[arg(long, default_value_t = String::from("info"))]
     log_level: String,
 
-    /// Suppress non-essential terminal output.
+    /// Suppress all logs except errors and final simulation output.
     #[arg(long)]
     quiet: bool,
-
-    /// Skip cryptographic proof verification. Do not use for trusted output.
-    #[arg(long)]
-    no_verify: bool,
-}
-
-struct ParseError {
-    input: String,
-    reason: String,
 }
 
 fn setup_logging(cli: &Cli) {
@@ -121,160 +85,57 @@ fn parse_log_level(log_level: &str) -> tracing::Level {
     }
 }
 
-fn parse_or_exit<T>(
-    inputs: &[String],
-    argument_name: &str,
-    parse: impl Fn(&str) -> Result<T, String>,
-) -> Vec<T> {
-    let (values, errors) = parse_all(inputs, parse);
-    if !errors.is_empty() {
-        tracing::error!("CLI Validation Error");
-        tracing::error!("Invalid {argument_name} argument(s):");
-        for error in errors {
-            tracing::error!("  {}: {}", error.input, error.reason);
-        }
-        std::process::exit(3);
-    }
-
-    values
-}
-
-fn parse_all<T>(
-    inputs: &[String],
-    parse: impl Fn(&str) -> Result<T, String>,
-) -> (Vec<T>, Vec<ParseError>) {
-    let mut values = Vec::new();
-    let mut errors = Vec::new();
-
-    for input in inputs {
-        match parse(input) {
-            Ok(value) => values.push(value),
-            Err(reason) => errors.push(ParseError {
-                input: input.clone(),
-                reason,
-            }),
-        }
-    }
-
-    (values, errors)
-}
-
-fn parse_slot(input: &str) -> Result<B256, String> {
-    let hex = validate_hex(input, "slot", HexLength::AtMost(64))?;
-
-    B256::from_str(&format!("0x{hex:0>64}")).map_err(|err| err.to_string())
-}
-
-fn parse_address(input: &str) -> Result<Address, String> {
-    let hex = validate_hex(input, "address", HexLength::Exact(40))?;
-
-    let has_uppercase = hex.chars().any(|ch| ch.is_ascii_uppercase());
-    let has_lowercase = hex.chars().any(|ch| ch.is_ascii_lowercase());
-
-    if has_uppercase {
-        if !input.starts_with("0x") {
-            return Err("bare addresses must be lowercase hex".to_string());
-        }
-
-        return Address::parse_checksummed(input, None).map_err(|_| {
-            if has_lowercase {
-                "mixed-case address has an invalid EIP-55 checksum".to_string()
-            } else {
-                "uppercase non-checksummed address is not accepted; use lowercase or EIP-55 checksum"
-                    .to_string()
-            }
-        });
-    }
-
-    Address::from_str(&format!("0x{hex}")).map_err(|err| err.to_string())
-}
-
-fn validate_hex(
-    input: &str,
-    value_name: &str,
-    length: HexLength,
-) -> Result<String, String> {
-    if input.is_empty() {
-        return Err(format!("empty {value_name}"));
-    }
-
-    let hex = input.strip_prefix("0x").unwrap_or(input);
-
-    match length {
-        HexLength::Exact(expected) => {
-            if hex.len() != expected  {
-                return Err(format!(
-                    "wrong length: expected {expected} hex characters, got {}",
-                    hex.len()
-                ));
-            }
-        },
-        HexLength::AtMost(max) => {
-            if hex.len() > max {
-                return Err(format!(
-                    "wrong length: expected {max} or less hex characters, got {}",
-                    hex.len()
-                ));
-            }
-        }
-    }
-
-    if !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        return Err("contains non-hex characters".to_string());
-    }
-
-    Ok(hex.to_string())
-}
-
-enum HexLength {
-    Exact(usize),
-    AtMost(usize),
-}
-
-fn main() {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenv().ok();
 
     let cli = Cli::parse();
     setup_logging(&cli);
+    let chain_config = match ChainConfig::get_config(&cli.chain.to_ascii_lowercase()) {
+        Some(config) => config,
+        None => {
+            tracing::error!("Chain does not exist. Reverting...");
+            std::process::exit(2);
+        }
+    };
 
-    let _addresses = parse_or_exit(&cli.address, "address", parse_address);
-    let _slots = parse_or_exit(&cli.slot, "slot", parse_slot);
-
-    if cli.start_block == cli.end_block {
-        tracing::info!(
-            "Start Block and End Block values are equal. Trace discovery will scan no blocks"
-        )
-    }
-
-    if cli.start_block > cli.end_block {
-        tracing::error!("CLI Validation Error");
-        tracing::error!("Start Block is greater than end block");
-        std::process::exit(2);
-    }
-
-    let _rpc_url = {
+    let rpc_url = {
         if let Some(url) = cli.rpc_url {
             url
         } else {
-            match env::var(&cli.alchemy_api_key_env) {
+            match env::var(&cli.rpc_url_env) {
                 Ok(url) => url,
                 Err(_) => {
                     tracing::error!("RPC URL missing");
                     tracing::error!(
                         "{}",
                         format!(
-                            "{0} variable name from .env file which is supported",
-                            &cli.alchemy_api_key_env
+                            "set {0} in your environment or pass --rpc-url",
+                            &cli.rpc_url_env
                         )
                     );
-                    tracing::error!("--rpc-url can be used as an override");
                     std::process::exit(4);
                 }
             }
         }
     };
-    
-    let _alchemy_network = cli.alchemy_network;
 
-    tracing::info!("Minimal setup cli");
+    let max_prior_txs = if let Some(max) = cli.max_prior_txs {
+        max
+    } else {
+        chain_config.default_max_prior_txs
+    };
+
+    tracing::info!(
+        chain = chain_config.short_name,
+        chain_id = chain_config.chain_id,
+        native_token = chain_config.native_token_symbol,
+        "minimal setup cli"
+    );
+
+    let provider = get_provider(rpc_url.as_str()).await?;
+
+    handle_subcommands(&cli.command, &chain_config, provider, max_prior_txs, cli.raw_output, cli.json_output, cli.quiet).await?;
+
+    Ok(())
 }
