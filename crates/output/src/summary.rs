@@ -128,7 +128,7 @@ pub fn format_summary(
             root.unique_addresses().len()
         ));
         buf.push_str(&format!("  Logs:          {}\n", result.logs.len()));
-        buf.push_str(&format!("  Storage Writes: {}\n", 0));
+        buf.push_str(&format!("  Storage Writes: {}\n", result.storage_writes.len()));
     }
 
     buf
@@ -168,6 +168,8 @@ mod tests {
             created_address: None,
             logs: vec![],
             root_frame: None,
+            storage_writes: vec![],
+            gas_profile: None,
             replay_metadata: ReplayMetadata {
                 mode,
                 target_tx_hash: None,
@@ -216,5 +218,56 @@ mod tests {
         let result = make_simulation_result(ReplayMode::Approximate);
         let output = format_summary(&result, None, false);
         assert!(output.contains("approximate replay"));
+    }
+
+    #[test]
+    fn summary_shows_actual_storage_write_count() {
+        use alloy_primitives::B256;
+        use evm::result::StorageWrite;
+
+        let mut result = make_simulation_result(ReplayMode::Exact);
+        result.root_frame = Some(evm::result::CallFrame {
+            depth: 0,
+            kind: evm::result::CallKind::Call,
+            caller: alloy_primitives::Address::ZERO,
+            target: Some(alloy_primitives::Address::ZERO),
+            code_address: Some(alloy_primitives::Address::ZERO),
+            created_address: None,
+            value: alloy_primitives::U256::ZERO,
+            calldata: Bytes::new(),
+            return_data: Bytes::new(),
+            revert_data: None,
+            gas_limit: 100_000,
+            gas_used: 21_000,
+            success: ExecutionStatus::Success,
+            children: vec![],
+            logs: vec![],
+            storage_writes: vec![],
+        });
+        result.storage_writes = vec![
+            StorageWrite {
+                address: alloy_primitives::Address::ZERO,
+                slot: B256::ZERO,
+                before: alloy_primitives::U256::ZERO,
+                after: alloy_primitives::U256::from(1),
+            },
+            StorageWrite {
+                address: alloy_primitives::Address::ZERO,
+                slot: B256::repeat_byte(0x01),
+                before: alloy_primitives::U256::from(100),
+                after: alloy_primitives::U256::from(200),
+            },
+            StorageWrite {
+                address: alloy_primitives::Address::repeat_byte(0x02),
+                slot: B256::ZERO,
+                before: alloy_primitives::U256::from(50),
+                after: alloy_primitives::U256::ZERO,
+            },
+        ];
+        let output = format_summary(&result, None, false);
+        assert!(
+            output.contains("Storage Writes: 3"),
+            "expected 'Storage Writes: 3', got: {output}"
+        );
     }
 }

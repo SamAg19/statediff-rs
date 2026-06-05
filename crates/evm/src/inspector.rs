@@ -1,20 +1,27 @@
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use revm::{
     Inspector,
     context::result::{ExecutionResult, HaltReason, Output},
     handler::MainnetContext,
-    interpreter::{CallInputs, CallOutcome, CreateInputs, CreateOutcome},
+    interpreter::{
+        CallInputs, CallOutcome, CreateInputs, CreateOutcome, Interpreter,
+        interpreter_types::{Jumps, InputsTr},
+    },
 };
 
 use crate::{
     fork_db::ForkDB,
-    result::{CallFrame, CallKind, ExecutionStatus},
+    result::{CallFrame, CallKind, ExecutionStatus, OpcodeGasRecord, RawLogs, StorageWrite},
 };
 
 #[derive(Debug, Clone)]
 pub struct CallTraceInspector {
     pub frame_stack: Vec<CallFrame>,
     pub depth: usize,
+    pub gas_remaining_before: u64,
+    pub current_opcode: u8,
+    pub opcode_records: Vec<OpcodeGasRecord>,
+    pub pending_sstore: Option<(Address, U256, U256)>,
 }
 
 impl CallTraceInspector {
@@ -22,7 +29,24 @@ impl CallTraceInspector {
         Self {
             frame_stack: vec![],
             depth: 0,
+            gas_remaining_before: 0,
+            current_opcode: 0,
+            opcode_records: vec![],
+            pending_sstore: None,
         }
+    }
+
+    pub fn take_opcode_records(&mut self) -> Vec<OpcodeGasRecord> {
+        std::mem::take(&mut self.opcode_records)
+    }
+
+    pub fn reset_for_target_tx(&mut self) {
+        self.frame_stack.clear();
+        self.depth = 0;
+        self.gas_remaining_before = 0;
+        self.current_opcode = 0;
+        self.opcode_records.clear();
+        self.pending_sstore = None;
     }
 
     pub fn init_root_frame(
@@ -66,12 +90,46 @@ impl CallTraceInspector {
 }
 
 impl Inspector<MainnetContext<ForkDB>> for CallTraceInspector {
+    fn step(&mut self, interp: &mut Interpreter, _context: &mut MainnetContext<ForkDB>) {
+        self.current_opcode = interp.bytecode.opcode();
+        self.gas_remaining_before = interp.gas.remaining();
+
+        if self.current_opcode == 0x55 {
+            if let (Ok(slot), Ok(value)) = (interp.stack.peek(0), interp.stack.peek(1)) {
+                let address = interp.input.target_address();
+                self.pending_sstore = Some((address, slot, value));
+            }
+        }
+    }
+
+    fn step_end(&mut self, interp: &mut Interpreter, _context: &mut MainnetContext<ForkDB>) {
+        let gas_cost = self.gas_remaining_before.saturating_sub(interp.gas.remaining());
+        self.opcode_records.push(OpcodeGasRecord {
+            opcode: self.current_opcode,
+            gas_cost,
+            depth: self.depth,
+        });
+
+        if let Some((address, slot, value)) = self.pending_sstore.take() {
+            if let Some(frame) = self.frame_stack.last_mut() {
+                frame.storage_writes.push(StorageWrite {
+                    address,
+                    slot: B256::from(slot.to_be_bytes::<32>()),
+                    before: U256::ZERO,
+                    after: value,
+                });
+            }
+        }
+    }
+
     fn call(
         &mut self,
         context: &mut MainnetContext<ForkDB>,
         inputs: &mut CallInputs,
     ) -> Option<CallOutcome> {
         let calldata = inputs.input.bytes(context);
+
+        self.depth += 1;
 
         let call_frame = CallFrame {
             depth: self.depth,
@@ -93,7 +151,6 @@ impl Inspector<MainnetContext<ForkDB>> for CallTraceInspector {
         };
 
         self.frame_stack.push(call_frame);
-        self.depth += 1;
 
         None
     }
@@ -125,13 +182,26 @@ impl Inspector<MainnetContext<ForkDB>> for CallTraceInspector {
         }
     }
 
+    fn log(&mut self, _context: &mut MainnetContext<ForkDB>, log: Log) {
+        if let Some(frame) = self.frame_stack.last_mut() {
+            frame.logs.push(RawLogs {
+                address: log.address,
+                topics: log.data.topics().to_vec(),
+                data: log.data.data.clone(),
+            });
+        } else {
+            tracing::debug!("log emitted with empty frame stack, discarding");
+        }
+    }
+
     fn create(
         &mut self,
         _context: &mut MainnetContext<ForkDB>,
         inputs: &mut CreateInputs,
     ) -> Option<CreateOutcome> {
-        if self.depth == 1 && self.frame_stack.len() == 1 {
-            self.depth += 1;
+        self.depth += 1;
+
+        if self.depth == 2 && self.frame_stack.len() == 1 {
             return None;
         }
 
@@ -155,7 +225,6 @@ impl Inspector<MainnetContext<ForkDB>> for CallTraceInspector {
         };
 
         self.frame_stack.push(call_frame);
-        self.depth += 1;
 
         None
     }
@@ -284,5 +353,38 @@ mod tests {
 
         assert!(stacked_inspector.take_root_frame().is_none());
         assert_eq!(stacked_inspector.frame_stack.len(), 2);
+    }
+
+    #[test]
+    fn new_inspector_has_empty_gas_profiling_state() {
+        let inspector = CallTraceInspector::new();
+        assert!(inspector.opcode_records.is_empty());
+        assert_eq!(inspector.gas_remaining_before, 0);
+        assert_eq!(inspector.current_opcode, 0);
+        assert!(inspector.pending_sstore.is_none());
+    }
+
+    #[test]
+    fn reset_for_target_tx_clears_all_state() {
+        let mut inspector = CallTraceInspector::new();
+        init_test_root(&mut inspector);
+        inspector.depth = 3;
+        inspector.gas_remaining_before = 50000;
+        inspector.current_opcode = 0x55;
+        inspector.opcode_records.push(OpcodeGasRecord {
+            opcode: 0x01,
+            gas_cost: 3,
+            depth: 1,
+        });
+        inspector.pending_sstore = Some((Address::ZERO, U256::from(1), U256::from(2)));
+
+        inspector.reset_for_target_tx();
+
+        assert!(inspector.frame_stack.is_empty());
+        assert_eq!(inspector.depth, 0);
+        assert!(inspector.opcode_records.is_empty());
+        assert_eq!(inspector.current_opcode, 0);
+        assert_eq!(inspector.gas_remaining_before, 0);
+        assert!(inspector.pending_sstore.is_none());
     }
 }

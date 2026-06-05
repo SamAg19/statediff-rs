@@ -12,9 +12,25 @@ use crate::{
     error::EvmError,
     finalize_root_frame,
     fork_db::{build_evm_context, create_fork_db},
-    result::{ReplayMode, SimulationResult, build_simulation_result},
+    gas_profile,
+    result::{ReplayMode, SimulationResult, StorageWrite, build_simulation_result},
     tx::build_tx_env,
 };
+
+pub fn extract_storage_writes(state: &revm::state::EvmState) -> Vec<StorageWrite> {
+    let mut writes = Vec::new();
+    for (address, account) in state {
+        for (slot_key, slot) in account.changed_storage_slots() {
+            writes.push(StorageWrite {
+                address: *address,
+                slot: alloy_primitives::B256::from(slot_key.to_be_bytes::<32>()),
+                before: slot.original_value,
+                after: slot.present_value,
+            });
+        }
+    }
+    writes
+}
 
 pub fn replay_mode_resolution(
     approx_replay_mode: bool,
@@ -59,6 +75,9 @@ pub fn approx_replay(
 
     let output = evm.inspect_tx(tx_env)?;
 
+    let storage_writes = extract_storage_writes(&output.state);
+    let opcode_records = evm.inspector.take_opcode_records();
+
     let mut root_frame = evm
         .inspector
         .take_root_frame()
@@ -67,7 +86,13 @@ pub fn approx_replay(
     finalize_root_frame(&mut root_frame, &output.result);
 
     let mut simulation_result = build_simulation_result(output.result);
+    simulation_result.gas_profile = Some(gas_profile::build_gas_profile(
+        &opcode_records,
+        &root_frame,
+        simulation_result.gas_used,
+    ));
     simulation_result.root_frame = Some(root_frame);
+    simulation_result.storage_writes = storage_writes;
 
     simulation_result.replay_metadata.mode = ReplayMode::Approximate;
     simulation_result.replay_metadata.target_tx_hash = Some(tx_hash);
@@ -105,9 +130,24 @@ pub fn exact_replay(
     let prior_txs_replayed = prior_txs.len();
     let start = Instant::now();
     for (i, tx) in prior_txs.into_iter().enumerate() {
-        let prior_tx_env = build_tx_env(tx)?;
-        if evm.transact_commit(prior_tx_env).is_err() {
-            return Err(EvmError::PriorTransactionFailed);
+        let mut prior_tx_env = build_tx_env(tx).map_err(|e| EvmError::PriorTransactionFailed {
+            index: i,
+            reason: format!("failed to build tx env: {e}"),
+        })?;
+        // Strip blob fields from prior transactions. Blob data is not available
+        // during replay and blob gas validation can reject transactions that were
+        // valid on-chain (block builders may bypass blob fee checks). The EVM
+        // state effects are identical without blobs.
+        if prior_tx_env.tx_type == 3 {
+            prior_tx_env.tx_type = 2;
+            prior_tx_env.blob_hashes.clear();
+            prior_tx_env.max_fee_per_blob_gas = 0;
+        }
+        if let Err(e) = evm.transact_commit(prior_tx_env) {
+            return Err(EvmError::PriorTransactionFailed {
+                index: i,
+                reason: format!("{e}"),
+            });
         }
         if let Some(ref cb) = progress_fn {
             cb(i + 1, prior_txs_replayed);
@@ -115,7 +155,12 @@ pub fn exact_replay(
     }
     let duration = start.elapsed();
 
+    evm.inspector.reset_for_target_tx();
+
     let output = evm.inspect_tx(tx_env)?;
+
+    let storage_writes = extract_storage_writes(&output.state);
+    let opcode_records = evm.inspector.take_opcode_records();
 
     let mut root_frame = evm
         .inspector
@@ -125,7 +170,13 @@ pub fn exact_replay(
     finalize_root_frame(&mut root_frame, &output.result);
 
     let mut simulation_result = build_simulation_result(output.result);
+    simulation_result.gas_profile = Some(gas_profile::build_gas_profile(
+        &opcode_records,
+        &root_frame,
+        simulation_result.gas_used,
+    ));
     simulation_result.root_frame = Some(root_frame);
+    simulation_result.storage_writes = storage_writes;
 
     simulation_result.replay_metadata.mode = ReplayMode::Exact;
     simulation_result.replay_metadata.target_tx_hash = Some(tx_hash);
@@ -209,5 +260,41 @@ mod tests {
                 max_prior_txs: 0
             })
         ));
+    }
+
+    #[test]
+    fn extract_storage_writes_captures_changed_slots() {
+        use alloy_primitives::Address;
+        use revm::state::{Account, EvmStorageSlot, TransactionId};
+
+        let tx_id = TransactionId::ZERO;
+        let mut state = revm::state::EvmState::default();
+
+        let addr = Address::repeat_byte(0x01);
+        let mut account = Account::default();
+        let slot_key = alloy_primitives::U256::from(1);
+        account.storage.insert(
+            slot_key,
+            EvmStorageSlot::new_changed(
+                alloy_primitives::U256::from(100),
+                alloy_primitives::U256::from(200),
+                tx_id,
+            ),
+        );
+        let unchanged_key = alloy_primitives::U256::from(2);
+        account.storage.insert(
+            unchanged_key,
+            EvmStorageSlot::new(alloy_primitives::U256::from(50), tx_id),
+        );
+        state.insert(addr, account);
+
+        let addr2 = Address::repeat_byte(0x02);
+        state.insert(addr2, Account::default());
+
+        let writes = extract_storage_writes(&state);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].address, addr);
+        assert_eq!(writes[0].before, alloy_primitives::U256::from(100));
+        assert_eq!(writes[0].after, alloy_primitives::U256::from(200));
     }
 }

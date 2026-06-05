@@ -3,10 +3,7 @@ use alloy_rpc_types::Block;
 use revm::{
     context::{BlockEnv, CfgEnv},
     context_interface::block::BlobExcessGasAndPrice,
-    primitives::{
-        eip4844::{BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN, BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE},
-        hardfork::SpecId,
-    },
+    primitives::hardfork::SpecId,
 };
 
 use crate::{chain::ChainConfig, error::EvmError};
@@ -17,16 +14,8 @@ pub fn build_block_env(block: &Block, config: &ChainConfig) -> Result<BlockEnv, 
     let spec = config.spec_for_block(number, timestamp)?;
 
     let blob_excess_gas_and_price = if let Some(excess_blob_gas) = block.header.excess_blob_gas {
-        if spec >= SpecId::PRAGUE {
-            Some(BlobExcessGasAndPrice::new(
-                excess_blob_gas,
-                BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE,
-            ))
-        } else if spec == SpecId::CANCUN {
-            Some(BlobExcessGasAndPrice::new(
-                excess_blob_gas,
-                BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN,
-            ))
+        if spec >= SpecId::CANCUN {
+            Some(BlobExcessGasAndPrice::new_with_spec(excess_blob_gas, spec))
         } else {
             return Err(EvmError::InvalidBlobValue);
         }

@@ -34,8 +34,8 @@ pub enum EvmError {
     #[error("Received tx not yet confirmed")]
     TransactionPending,
 
-    #[error("Transaction error when processing a prior transaction")]
-    PriorTransactionFailed,
+    #[error("prior transaction {index} failed: {reason}")]
+    PriorTransactionFailed { index: usize, reason: String },
 
     #[error(
         "failed to extract call trace root frame after execution; inspector frame stack ended in an unexpected state, likely due to mismatched call/call_end hooks"

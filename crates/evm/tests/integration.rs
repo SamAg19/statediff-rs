@@ -29,7 +29,7 @@ const ETH_TRANSFER_TX_HASH: &str =
 const CONTRACT_CREATION_TX_HASH: &str =
     "0xe6b9ee4e53ef1724b6843ddfa8a03727e7862bb77fc6d6db95b235a391be8418";
 const INTERNAL_REVERT_TX_HASH: &str =
-    "0xa12c0aa31aedc3197a4081685b6fa6d04601251afed333916844c3ffac9d2d76";
+    "0xa5960ceff5b1cf8a11c27ae3b8fcaa32ebe4c4651fdb0a74f760a51d93f164d7";
 const ERC20_TRANSFER_TX_HASH: &str =
     "0x7d759bc54164817be054b0942539abed53f854bc5dc339ee8bb22916fa0b0766";
 
@@ -489,14 +489,16 @@ async fn replay_and_decode_shows_transfer_in_trace() {
 
     let mut cache = SignatureCache::new();
     cache.prefetch_selectors(selectors).await;
-    let signatures = cache.into_map();
+    let (signatures, _err_sigs, _event_sigs) = cache.into_maps();
 
     assert!(
         signatures.contains_key(&transfer_selector),
         "OpenChain should resolve the transfer selector"
     );
 
-    let trace_output = output::trace::format_trace(&root_frame, &signatures, false);
+    let empty_err_sigs = std::collections::HashMap::new();
+    let empty_event_sigs = std::collections::HashMap::new();
+    let trace_output = output::trace::format_trace(&root_frame, &signatures, &empty_err_sigs, &empty_event_sigs, false);
     assert!(
         trace_output.contains("transfer"),
         "trace should show decoded 'transfer' function name, got:\n{trace_output}"

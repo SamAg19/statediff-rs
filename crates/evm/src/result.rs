@@ -100,6 +100,48 @@ pub struct StorageWrite {
 }
 
 #[derive(Debug, Clone)]
+pub struct OpcodeGasRecord {
+    pub opcode: u8,
+    pub gas_cost: u64,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpcodeGasSummary {
+    pub opcode: u8,
+    pub name: String,
+    pub total_gas: u64,
+    pub count: u64,
+    pub percentage: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameGasSummary {
+    pub depth: usize,
+    pub kind: CallKind,
+    pub target: Option<Address>,
+    pub inclusive_gas: u64,
+    pub exclusive_gas: u64,
+    pub percentage: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GasHotspot {
+    pub opcode: u8,
+    pub name: String,
+    pub gas_cost: u64,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct GasProfile {
+    pub by_opcode: Vec<OpcodeGasSummary>,
+    pub by_frame: Vec<FrameGasSummary>,
+    pub hotspots: Vec<GasHotspot>,
+    pub total_steps: u64,
+}
+
+#[derive(Debug, Clone)]
 pub enum ReplayMode {
     Exact,
     Approximate,
@@ -203,6 +245,44 @@ impl CallFrame {
         }
     }
 
+    pub fn collect_revert_selectors(&self) -> Vec<[u8; 4]> {
+        let mut seen = HashSet::new();
+        self.collect_revert_selectors_inner(&mut seen);
+        seen.into_iter().collect()
+    }
+
+    fn collect_revert_selectors_inner(&self, seen: &mut HashSet<[u8; 4]>) {
+        if self.success == ExecutionStatus::Revert {
+            if let Some(ref revert_data) = self.revert_data {
+                if let Some(sel) = revert_data.get(..4) {
+                    if let Ok(selector) = sel.try_into() {
+                        seen.insert(selector);
+                    }
+                }
+            }
+        }
+        for child in &self.children {
+            child.collect_revert_selectors_inner(seen);
+        }
+    }
+
+    pub fn collect_event_topics(&self) -> Vec<B256> {
+        let mut seen = HashSet::new();
+        self.collect_event_topics_inner(&mut seen);
+        seen.into_iter().collect()
+    }
+
+    fn collect_event_topics_inner(&self, seen: &mut HashSet<B256>) {
+        for log in &self.logs {
+            if let Some(topic0) = log.topics.first() {
+                seen.insert(*topic0);
+            }
+        }
+        for child in &self.children {
+            child.collect_event_topics_inner(seen);
+        }
+    }
+
     pub fn unique_addresses(&self) -> HashSet<Address> {
         let mut addresses = HashSet::new();
 
@@ -241,6 +321,8 @@ pub struct SimulationResult {
     /// The inspector-produced root frame represents the top-level call/create,
     /// not the transaction result.
     pub root_frame: Option<CallFrame>,
+    pub storage_writes: Vec<StorageWrite>,
+    pub gas_profile: Option<GasProfile>,
     pub replay_metadata: ReplayMetadata,
 }
 
@@ -306,6 +388,8 @@ pub fn build_simulation_result(raw_output: ExecutionResult<HaltReason>) -> Simul
         created_address,
         logs: convert_logs(logs),
         root_frame: None,
+        storage_writes: vec![],
+        gas_profile: None,
         replay_metadata: ReplayMetadata {
             mode: ReplayMode::Approximate,
             target_tx_hash: None,
@@ -440,6 +524,37 @@ mod tests {
         assert_eq!(selectors.len(), 2);
         assert!(selectors.contains(&sel_a));
         assert!(selectors.contains(&sel_b));
+    }
+
+    #[test]
+    fn collect_event_topics_deduplicates() {
+        let addr = Address::repeat_byte(0x01);
+        let topic_a = B256::repeat_byte(0xaa);
+        let topic_b = B256::repeat_byte(0xbb);
+
+        let mut child1 = make_frame(CallKind::Call, addr, vec![]);
+        child1.logs.push(RawLogs {
+            address: addr,
+            topics: vec![topic_a],
+            data: Bytes::new(),
+        });
+        let mut child2 = make_frame(CallKind::Call, addr, vec![]);
+        child2.logs.push(RawLogs {
+            address: addr,
+            topics: vec![topic_a], // duplicate
+            data: Bytes::new(),
+        });
+        child2.logs.push(RawLogs {
+            address: addr,
+            topics: vec![topic_b],
+            data: Bytes::new(),
+        });
+
+        let root = make_frame(CallKind::Call, addr, vec![child1, child2]);
+        let topics = root.collect_event_topics();
+        assert_eq!(topics.len(), 2);
+        assert!(topics.contains(&topic_a));
+        assert!(topics.contains(&topic_b));
     }
 
     #[test]

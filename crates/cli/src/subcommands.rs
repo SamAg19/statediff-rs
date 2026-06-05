@@ -215,6 +215,54 @@ pub async fn handle_subcommands(
                 }
             };
 
+            let (signatures, error_signatures, event_signatures) =
+                if let Some(ref root_frame) = simulation_result.root_frame {
+                    let selectors = root_frame.collect_selectors();
+                    let revert_selectors = root_frame.collect_revert_selectors();
+                    let event_topics = root_frame.collect_event_topics();
+                    let mut all_revert_selectors = revert_selectors;
+                    if let Some(ref revert_data) = simulation_result.revert_data {
+                        if revert_data.len() >= 4 {
+                            if let Ok(sel) = revert_data[..4].try_into() {
+                                let sel: [u8; 4] = sel;
+                                if !all_revert_selectors.contains(&sel) {
+                                    all_revert_selectors.push(sel);
+                                }
+                            }
+                        }
+                    }
+                    let total = selectors.len() + all_revert_selectors.len() + event_topics.len();
+                    if total > 0 {
+                        let sig_spinner = if show_progress {
+                            let sp = ProgressBar::new_spinner();
+                            sp.set_style(
+                                ProgressStyle::default_spinner()
+                                    .template("{spinner:.cyan} {msg}")
+                                    .unwrap(),
+                            );
+                            sp.enable_steady_tick(std::time::Duration::from_millis(100));
+                            sp.set_message(format!(
+                                "Resolving {total} signatures..."
+                            ));
+                            Some(sp)
+                        } else {
+                            None
+                        };
+                        let mut cache = SignatureCache::new();
+                        cache.prefetch_selectors(selectors).await;
+                        cache.prefetch_error_selectors(all_revert_selectors).await;
+                        cache.prefetch_event_topics(event_topics).await;
+                        if let Some(sp) = sig_spinner {
+                            sp.finish_and_clear();
+                        }
+                        cache.into_maps()
+                    } else {
+                        (HashMap::new(), HashMap::new(), HashMap::new())
+                    }
+                } else {
+                    (HashMap::new(), HashMap::new(), HashMap::new())
+                };
+
             match simulation_result.status {
                 ExecutionStatus::Revert => {
                     let label = if color {
@@ -222,15 +270,22 @@ pub async fn handle_subcommands(
                     } else {
                         "Transaction REVERTED".to_string()
                     };
-                    println!("{label}");
                     if let Some(ref data) = simulation_result.revert_data {
                         if !data.is_empty() {
+                            let revert_sel: Option<[u8; 4]> = data.get(..4).and_then(|s| s.try_into().ok());
+                            let err_candidates = revert_sel.and_then(|s| error_signatures.get(&s));
+                            let decoded = decode::revert::decode_revert(data, err_candidates.map(|v| v.as_slice()));
+                            println!("{label}: {decoded}");
                             println!("  Revert data: {} bytes", data.len());
                             let truncated = &data[..data.len().min(64)];
                             let hex = Bytes::copy_from_slice(truncated);
                             let suffix = if data.len() > 64 { "..." } else { "" };
                             println!("  {hex}{suffix}");
+                        } else {
+                            println!("{label} (no reason provided)");
                         }
+                    } else {
+                        println!("{label} (no reason provided)");
                     }
                     println!();
                 }
@@ -246,41 +301,8 @@ pub async fn handle_subcommands(
                 ExecutionStatus::Success => {}
             }
 
-            let signatures: HashMap<[u8; 4], Vec<String>> =
-                if let Some(ref root_frame) = simulation_result.root_frame {
-                    let selectors = root_frame.collect_selectors();
-                    if !selectors.is_empty() {
-                        let sig_spinner = if show_progress {
-                            let sp = ProgressBar::new_spinner();
-                            sp.set_style(
-                                ProgressStyle::default_spinner()
-                                    .template("{spinner:.cyan} {msg}")
-                                    .unwrap(),
-                            );
-                            sp.enable_steady_tick(std::time::Duration::from_millis(100));
-                            sp.set_message(format!(
-                                "Resolving {} function signatures...",
-                                selectors.len()
-                            ));
-                            Some(sp)
-                        } else {
-                            None
-                        };
-                        let mut cache = SignatureCache::new();
-                        cache.prefetch_selectors(selectors).await;
-                        if let Some(sp) = sig_spinner {
-                            sp.finish_and_clear();
-                        }
-                        cache.into_map()
-                    } else {
-                        HashMap::new()
-                    }
-                } else {
-                    HashMap::new()
-                };
-
             if let Some(ref root_frame) = simulation_result.root_frame {
-                let trace = output::trace::format_trace(root_frame, &signatures, color);
+                let trace = output::trace::format_trace(root_frame, &signatures, &error_signatures, &event_signatures, color);
                 println!("{trace}");
             } else {
                 println!("(no call trace available)");
@@ -292,6 +314,14 @@ pub async fn handle_subcommands(
 
             let summary = output::summary::format_summary(&simulation_result, Some(&receipt), color);
             println!("{summary}");
+
+            if let Some(ref gas_profile) = simulation_result.gas_profile {
+                if !raw_output {
+                    println!("────────────────────────────────────────");
+                }
+                let gas_output = output::gas_profile::format_gas_profile(gas_profile, color);
+                println!("{gas_output}");
+            }
 
             Ok(())
         }
